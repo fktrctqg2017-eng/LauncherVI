@@ -1,0 +1,40 @@
+[package]
+name = "gta6-launcher"
+version = "1.0.6"
+edition = "2024"
+description = "Extreme Launcher (LauncherGTAVI - by @lirika) for GTA 6 Recomp (ExtremeUtility / VIctory)"
+
+[dependencies]
+eframe = { version = "0.38.0", default-features = false, features = [
+    "glow",
+    "default_fonts",
+    "system_fonts",
+    "clipboard",
+    "links",
+] }
+rfd = "0.18.0"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+png = "0.18"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
+sysinfo = "0.40"
+windows-sys = { version = "0.61.2", features = [
+    "Win32_Foundation",
+    "Win32_Globalization",
+    "Win32_Media",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_Memory",
+    "Win32_System_ProcessStatus",
+    "Win32_System_Registry",
+    "Win32_System_Threading",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

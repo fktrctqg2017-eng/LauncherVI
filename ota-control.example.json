@@ -1,0 +1,5 @@
+{
+  "enabled": true,
+  "notice": "v1.0.6: исправлено мерцание текстур (SUBMIT_SPLIT=0, Low Tex для 8 ГБ VRAM), пересвет (Probe Neutral), утечка ОЗУ и добавлена Справка по настройкам.",
+  "min_version": "1.0.5"
+}

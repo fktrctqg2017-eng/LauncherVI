@@ -1,0 +1,9 @@
+/target/
+/.cargo/
+*.exe
+*.dll
+*.log
+*.bak
+*.ota_tmp
+*.pdb
+Push_To_GitHub.bat
