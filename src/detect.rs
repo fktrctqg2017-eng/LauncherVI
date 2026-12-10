@@ -1,3 +1,5 @@
+use crate::theme::ThemeSettings;
+use crate::updater::OtaChannel;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -7,6 +9,7 @@ use std::time::Instant;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum EngineKind {
+    Extreme,
     Darner,
     Victory,
 }
@@ -19,7 +22,7 @@ fn default_true() -> bool {
     true
 }
 
-pub const CURRENT_CONFIG_SCHEMA: u32 = 3;
+pub const CURRENT_CONFIG_SCHEMA: u32 = 12;
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct LauncherConfig {
@@ -37,6 +40,24 @@ pub struct LauncherConfig {
     pub debug_log_enabled: bool,
     #[serde(default = "default_true")]
     pub auto_calibrate_after_session: bool,
+    #[serde(default = "default_true")]
+    pub preserve_preload_on_update: bool,
+    #[serde(default)]
+    pub preserve_shaders_on_core_change: bool,
+    #[serde(default)]
+    pub theme: ThemeSettings,
+    #[serde(default)]
+    pub ota_channel: OtaChannel,
+    #[serde(default)]
+    pub expert_mode: bool,
+    #[serde(default)]
+    pub trainer_active: bool,
+    #[serde(default = "default_true")]
+    pub trainer_auto_inject: bool,
+    #[serde(default)]
+    pub trainer_source_dir: Option<PathBuf>,
+    #[serde(default)]
+    pub onboarding_done: bool,
     #[serde(default)]
     pub config_schema_version: u32,
 }
@@ -51,7 +72,7 @@ impl LauncherConfig {
         }
         Self {
             game_dir: None,
-            preferred_engine: Some("darner".to_owned()),
+            preferred_engine: None,
             selected_profile: "auto".to_owned(),
             deep_optimize_session: true,
             apply_nv_profile_on_launch: true,
@@ -60,6 +81,15 @@ impl LauncherConfig {
             background_dim: default_bg_dim(),
             debug_log_enabled: true,
             auto_calibrate_after_session: true,
+            preserve_preload_on_update: true,
+            preserve_shaders_on_core_change: false,
+            theme: ThemeSettings::default(),
+            ota_channel: OtaChannel::default(),
+            expert_mode: false,
+            trainer_active: false,
+            trainer_auto_inject: true,
+            trainer_source_dir: None,
+            onboarding_done: false,
             config_schema_version: CURRENT_CONFIG_SCHEMA,
         }
     }
@@ -105,6 +135,19 @@ pub fn victory_home() -> PathBuf {
     PathBuf::from(".")
 }
 
+pub fn extreme_home() -> PathBuf {
+    if let Ok(d) = std::env::var("LARP_DATA_DIR")
+        && !d.trim().is_empty()
+    {
+        let p = PathBuf::from(d);
+        return p.parent().map_or_else(|| p.clone(), Path::to_path_buf);
+    }
+    if let Ok(local) = std::env::var("LOCALAPPDATA") {
+        return PathBuf::from(local).join("larp");
+    }
+    PathBuf::from(".")
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct CacheStats {
     pub shader_files: usize,
@@ -113,22 +156,27 @@ pub struct CacheStats {
     pub library_bytes: u64,
     pub warmed_marks: usize,
     pub current_exe_warmed: bool,
+    pub carried_over_core: bool,
     pub log_count: usize,
     pub log_bytes: u64,
     pub dlss_ready: bool,
     pub fsr_ready: bool,
+    pub has_shader_replace: bool,
 }
 
 #[derive(Clone, Debug)]
 pub struct DetectedInstallation {
     pub game_dir: PathBuf,
     pub root_dir: Option<PathBuf>,
+    pub extreme_exe: Option<PathBuf>,
     pub darner_exe: Option<PathBuf>,
     pub victory_exe: Option<PathBuf>,
     pub title_exe: Option<PathBuf>,
     pub optimize_dir: Option<PathBuf>,
     pub settings_txt: PathBuf,
     pub bindings_ini: PathBuf,
+    pub controls_ini: PathBuf,
+    pub extreme_settings_ini: PathBuf,
     pub game_xml_darner: PathBuf,
     pub game_xml_victory: PathBuf,
 }
@@ -136,13 +184,27 @@ pub struct DetectedInstallation {
 impl DetectedInstallation {
     pub fn engine_exe(&self, kind: &EngineKind) -> Option<&Path> {
         match kind {
-            EngineKind::Darner => self.darner_exe.as_deref().or(self.victory_exe.as_deref()),
-            EngineKind::Victory => self.victory_exe.as_deref().or(self.darner_exe.as_deref()),
+            EngineKind::Extreme => self
+                .extreme_exe
+                .as_deref()
+                .or(self.darner_exe.as_deref())
+                .or(self.victory_exe.as_deref()),
+            EngineKind::Darner => self
+                .darner_exe
+                .as_deref()
+                .or(self.extreme_exe.as_deref())
+                .or(self.victory_exe.as_deref()),
+            EngineKind::Victory => self
+                .victory_exe
+                .as_deref()
+                .or(self.extreme_exe.as_deref())
+                .or(self.darner_exe.as_deref()),
         }
     }
 
     pub fn is_valid(&self) -> bool {
-        (self.darner_exe.is_some() || self.victory_exe.is_some()) && self.title_exe.is_some()
+        (self.extreme_exe.is_some() || self.darner_exe.is_some() || self.victory_exe.is_some())
+            && self.title_exe.is_some()
     }
 
     /// Computes completeness score so multi-drive auto-detect prioritizes the richest install.
@@ -150,6 +212,9 @@ impl DetectedInstallation {
         let mut score = 0u32;
         if self.title_exe.is_some() {
             score += 40;
+        }
+        if self.extreme_exe.is_some() {
+            score += 35;
         }
         if self.darner_exe.is_some() {
             score += 30;
@@ -173,7 +238,11 @@ impl DetectedInstallation {
 /// Checks if `dir` is a valid GTA 6 Recomp `Game/` directory or parent containing `Game/`.
 pub fn validate_game_dir(dir: &Path) -> Option<PathBuf> {
     let has_engine = |d: &Path| {
-        (d.join("ExtremeUtility.exe").is_file() || d.join("darner.exe").is_file() || d.join("victory.exe").is_file())
+        (d.join("Extreme.exe").is_file()
+            || d.join("larp.exe").is_file()
+            || d.join("ExtremeUtility.exe").is_file()
+            || d.join("darner.exe").is_file()
+            || d.join("victory.exe").is_file())
             && d.join("game_scarlett_master.exe").is_file()
     };
     if has_engine(dir) {
@@ -485,11 +554,31 @@ pub fn inspect_installation(game_dir: &Path) -> DetectedInstallation {
     let dhome = darner_home();
     let vhome = victory_home();
 
-    let darner_exe = Some(resolved.join("ExtremeUtility.exe"))
-        .filter(|p| p.is_file())
-        .or_else(|| Some(resolved.join("darner.exe")).filter(|p| p.is_file()));
+    let eu = resolved.join("ExtremeUtility.exe");
+    let dr = resolved.join("darner.exe");
+    let darner_exe = match (eu.is_file(), dr.is_file()) {
+        (true, true) => {
+            let eu_t = std::fs::metadata(&eu).and_then(|m| m.modified()).ok();
+            let dr_t = std::fs::metadata(&dr).and_then(|m| m.modified()).ok();
+            if dr_t > eu_t { Some(dr) } else { Some(eu) }
+        }
+        (true, false) => Some(eu),
+        (false, true) => Some(dr),
+        (false, false) => None,
+    };
+
+    let ext = resolved.join("Extreme.exe");
+    let lrp = resolved.join("larp.exe");
+    let extreme_exe = if ext.is_file() {
+        Some(ext)
+    } else if lrp.is_file() {
+        Some(lrp)
+    } else {
+        None
+    };
 
     DetectedInstallation {
+        extreme_exe,
         darner_exe,
         victory_exe: Some(resolved.join("victory.exe")).filter(|p| p.is_file()),
         title_exe: Some(resolved.join("game_scarlett_master.exe")).filter(|p| p.is_file()),
@@ -498,32 +587,47 @@ pub fn inspect_installation(game_dir: &Path) -> DetectedInstallation {
         optimize_dir,
         settings_txt: dhome.join("darner-settings.txt"),
         bindings_ini: dhome.join("bindings.ini"),
+        controls_ini: dhome.join("controls.ini"),
+        extreme_settings_ini: dhome.join(r"data\7952987A\settings.ini"),
         game_xml_darner: dhome.join(r"data\7952987A\storage\settings\settings.xml"),
         game_xml_victory: vhome.join(r"data\7952987A\storage\settings\settings.xml"),
     }
 }
 
 pub fn collect_cache_stats(install: Option<&DetectedInstallation>) -> CacheStats {
-    let home = darner_home();
+    collect_cache_stats_at(&darner_home(), install)
+}
+
+pub fn collect_cache_stats_at(home: &Path, install: Option<&DetectedInstallation>) -> CacheStats {
     let mut stats = CacheStats::default();
 
-    let (shader_files, shader_bytes) = count_dir_files(&home.join("cache").join("shaders"), 2);
-    stats.shader_files = shader_files;
-    stats.shader_bytes = shader_bytes;
+    let (sf1, sb1) = count_dir_files(&home.join("cache").join("shaders"), 2);
+    let (sf2, sb2) = count_dir_files(&home.join("cache-extreme").join("shaders"), 2);
+    stats.shader_files = sf1 + sf2;
+    stats.shader_bytes = sb1 + sb2;
 
     let pipe_dir = home.join("cache").join("pipelines");
-    if let Ok(meta) = std::fs::metadata(pipe_dir.join("known-pipelines.bin")) {
+    let pipe_ext_dir = home.join("cache-extreme").join("pipelines");
+    if let Ok(meta) = std::fs::metadata(pipe_dir.join("known-pipelines.bin"))
+        .or_else(|_| std::fs::metadata(pipe_ext_dir.join("known-pipelines.bin")))
+    {
         stats.known_pipelines_bytes = meta.len();
     }
-    let (_, pipe_bytes) = count_dir_files(&pipe_dir, 3);
+    let (_, pb1) = count_dir_files(&pipe_dir, 3);
+    let (_, pb2) = count_dir_files(&pipe_ext_dir, 3);
+    let pipe_bytes = pb1 + pb2;
     stats.library_bytes = pipe_bytes;
+    let payload_bytes = pipe_bytes.saturating_sub(stats.known_pipelines_bytes);
 
     let warmed_dir = home.join("warmed");
     if let Ok(rd) = std::fs::read_dir(&warmed_dir) {
         let count = rd.flatten().filter(|e| e.path().is_file()).count();
         stats.warmed_marks = count;
-        stats.current_exe_warmed = count > 0;
     }
+    // `preload --all / --used` writes the compiled host pipeline library without creating a file in `warmed/`.
+    stats.current_exe_warmed = stats.warmed_marks > 0
+        || (stats.shader_files >= 2000 && payload_bytes >= 32 * 1024 * 1024)
+        || (stats.shader_files >= 500 && payload_bytes >= 8 * 1024 * 1024);
 
     let (log_count, log_bytes) = count_dir_files(&home.join("logs"), 1);
     stats.log_count = log_count;
@@ -535,9 +639,13 @@ pub fn collect_cache_stats(install: Option<&DetectedInstallation>) -> CacheStats
         || install
             .and_then(|i| i.root_dir.as_ref().map(|r| r.join(&sl_rel).is_file()))
             .unwrap_or(false)
-        || install.is_some_and(|i| i.game_dir.join(&sl_rel).is_file());
+        || install.is_some_and(|i| i.game_dir.join(&sl_rel).is_file())
+        || install.is_some_and(|i| i.game_dir.join("dlss").is_dir());
     stats.fsr_ready = home.join(fsr_rel).is_dir()
-        || install.is_some_and(|i| i.game_dir.join(fsr_rel).is_dir());
+        || install.is_some_and(|i| i.game_dir.join(fsr_rel).is_dir())
+        || install.is_some_and(|i| i.game_dir.join("amd_fidelityfx_upscaler_dx12.dll").is_file())
+        || install.is_some_and(|i| i.game_dir.join("fsr").is_dir());
+    stats.has_shader_replace = install.is_some_and(|i| i.game_dir.join("shader-replace").is_dir());
 
     stats
 }
@@ -550,20 +658,38 @@ fn count_dir_files(dir: &Path, depth: usize) -> (usize, u64) {
     let mut bytes = 0u64;
     if let Ok(entries) = std::fs::read_dir(dir) {
         for entry in entries.flatten() {
-            let p = entry.path();
-            if p.is_file() {
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_file() {
                 count += 1;
                 if let Ok(m) = entry.metadata() {
                     bytes += m.len();
                 }
-            } else if p.is_dir() && depth > 1 {
-                let (c, b) = count_dir_files(&p, depth - 1);
+            } else if ft.is_dir() && depth > 1 {
+                let (c, b) = count_dir_files(&entry.path(), depth - 1);
                 count += c;
                 bytes += b;
             }
         }
     }
     (count, bytes)
+}
+
+pub fn write_preload_warmed_marker() {
+    let dir = darner_home().join("warmed");
+    if std::fs::create_dir_all(&dir).is_ok() {
+        let _ = std::fs::write(dir.join("launcher-preload"), b"preloaded\r\n");
+    }
+}
+
+pub fn clear_warmed_marks() {
+    let dir = darner_home().join("warmed");
+    if let Ok(rd) = std::fs::read_dir(&dir) {
+        for entry in rd.flatten() {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
 }
 
 #[cfg(test)]
@@ -602,6 +728,33 @@ mod tests {
         assert_eq!(found, vec![game]);
         assert!(is_skipped_scan_dir("Windows"));
         assert!(is_skipped_scan_dir("$Recycle.Bin"));
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn collect_cache_stats_recognizes_preloaded_pipeline_library_without_marker() {
+        let tmp = std::env::temp_dir().join("gta6_launcher_cache_warmed_test");
+        let _ = std::fs::remove_dir_all(&tmp);
+        let shaders = tmp.join("cache").join("shaders");
+        let pipes = tmp.join("cache").join("pipelines");
+        std::fs::create_dir_all(&shaders).unwrap();
+        std::fs::create_dir_all(&pipes).unwrap();
+
+        // Fewer than 2000 shaders -> still needs preload
+        for i in 0..10 {
+            std::fs::write(shaders.join(format!("s{i}.dxil")), b"x").unwrap();
+        }
+        std::fs::write(pipes.join("known-pipelines.bin"), vec![0u8; 1024]).unwrap();
+        assert!(!collect_cache_stats_at(&tmp, None).current_exe_warmed);
+
+        // 2000 shaders + >=32 MiB pipeline library -> detected as warmed
+        for i in 10..2000 {
+            std::fs::write(shaders.join(format!("s{i}.dxil")), b"x").unwrap();
+        }
+        let big = std::fs::File::create(pipes.join("host-library.bin")).unwrap();
+        big.set_len(33 * 1024 * 1024).unwrap();
+        assert!(collect_cache_stats_at(&tmp, None).current_exe_warmed);
+
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

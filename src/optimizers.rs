@@ -198,9 +198,22 @@ if ($isAdmin) {
     powercfg /setacvalueindex SCHEME_CURRENT SUB_PROCESSOR PERFBOOSTMODE 2     | Out-Null
     powercfg /setacvalueindex SCHEME_CURRENT SUB_PROCESSOR CPMINCORES 100      | Out-Null
     if ($SessionMode) {
+        $prevMinCpu = 5
+        try {
+            $q = (powercfg /query SCHEME_CURRENT SUB_PROCESSOR PROCTHROTTLEMIN | Select-String '0x[0-9a-fA-F]+' | Select-Object -Last 1).Matches.Value
+            if ($q) { $prevMinCpu = [Convert]::ToInt32($q, 16) }
+        } catch { }
         powercfg /setacvalueindex SCHEME_CURRENT SUB_PROCESSOR PROCTHROTTLEMIN 100 | Out-Null
         $sessPath = Join-Path $bkpDir 'session-state.json'
-        if (-not (Test-Path $sessPath)) {
+        $stale = $false
+        if (Test-Path $sessPath) {
+            try {
+                $old = Get-Content -Path $sessPath -Raw | ConvertFrom-Json
+                $age = (Get-Date) - [datetime]::Parse($old.StartedAt)
+                if ($age.TotalHours -ge 8) { $stale = $true }
+            } catch { $stale = $true }
+        }
+        if (-not (Test-Path $sessPath) -or $stale) {
             $stopped = @()
             foreach ($svcName in @('SysMain', 'WSearch', 'DiagTrack', 'DoSvc', 'BITS')) {
                 $svc = Get-Service -Name $svcName -ErrorAction SilentlyContinue
@@ -208,7 +221,7 @@ if ($isAdmin) {
                     try { Stop-Service -Name $svcName -Force -NoWait -ErrorAction Stop; $stopped += $svcName } catch { }
                 }
             }
-            @{ StartedAt = (Get-Date).ToString('s'); StoppedServices = $stopped; PrevMinCpu = 5 } |
+            @{ StartedAt = (Get-Date).ToString('s'); StoppedServices = $stopped; PrevMinCpu = $prevMinCpu } |
                 ConvertTo-Json | Set-Content -Path $sessPath -Encoding UTF8
             Write-Output ("  OK: CPU=100%, приостановлено служб: " + $(if ($stopped.Count -gt 0) { $stopped -join ', ' } else { '0' }))
         }
@@ -218,7 +231,7 @@ if ($isAdmin) {
 
 $gpuKey = 'HKCU:\Software\Microsoft\DirectX\UserGpuPreferences'
 if (-not (Test-Path $gpuKey)) { New-Item -Path $gpuKey -Force | Out-Null }
-foreach ($exe in @('darner.exe', 'victory.exe', 'game_scarlett_master.exe')) {
+foreach ($exe in @('Extreme.exe', 'ExtremeUtility.exe', 'darner.exe', 'victory.exe', 'game_scarlett_master.exe')) {
     $full = Join-Path $GameDir $exe
     if (Test-Path $full) {
         Set-ItemProperty $gpuKey -Name $full -Value 'GpuPreference=2;SwapEffectUpgradeEnable=0;' -Type String -ErrorAction SilentlyContinue
@@ -325,13 +338,20 @@ Get-PnpDevice -PresentOnly -ErrorAction SilentlyContinue |
 
 $gpuKey = 'HKCU:\Software\Microsoft\DirectX\UserGpuPreferences'
 if (-not (Test-Path $gpuKey)) { New-Item -Path $gpuKey -Force | Out-Null }
-foreach ($exe in @('darner.exe', 'victory.exe', 'game_scarlett_master.exe')) {
+foreach ($exe in @('Extreme.exe', 'ExtremeUtility.exe', 'darner.exe', 'victory.exe', 'game_scarlett_master.exe')) {
     $full = Join-Path $GameDir $exe
     if (Test-Path $full) {
         Set-ItemProperty $gpuKey -Name $full -Value 'GpuPreference=2;SwapEffectUpgradeEnable=0;' -Type String -ErrorAction SilentlyContinue
     }
 }
-Write-Output "  OK: Постоянные твики Windows (MMCSS, HAGS, Timer, GameDVR Off, USB HID, NTFS) применены."
+
+try {
+    $excl = @((Get-MpPreference -ErrorAction Stop).ExclusionPath)
+    foreach ($ep in @($GameDir, (Join-Path $env:LOCALAPPDATA 'darner'), (Join-Path $env:LOCALAPPDATA 'larp'), (Join-Path $env:LOCALAPPDATA 'VIctory'), (Join-Path $env:LOCALAPPDATA 'NVIDIA\DXCache'), (Join-Path $env:LOCALAPPDATA 'D3DSCache'))) {
+        if ($ep -and ($excl -notcontains $ep)) { Add-MpPreference -ExclusionPath $ep -ErrorAction Stop }
+    }
+} catch { }
+Write-Output "  OK: Постоянные твики Windows (MMCSS, HAGS, Timer, GameDVR Off, USB HID, NTFS, Defender) применены."
 "#;
 
 const PS_REVERT_TWEAKS: &str = r#"$ErrorActionPreference = 'Continue'
@@ -441,7 +461,7 @@ Write-Output "[*] Настройка профиля видеодрайвера (
 
 $gpuKey = 'HKCU:\Software\Microsoft\DirectX\UserGpuPreferences'
 if (-not (Test-Path $gpuKey)) { New-Item -Path $gpuKey -Force | Out-Null }
-foreach ($exe in @('darner.exe', 'victory.exe', 'game_scarlett_master.exe')) {
+foreach ($exe in @('Extreme.exe', 'ExtremeUtility.exe', 'darner.exe', 'victory.exe', 'game_scarlett_master.exe')) {
     $full = Join-Path $GameDir $exe
     if (Test-Path $full) {
         Set-ItemProperty $gpuKey -Name $full -Value 'GpuPreference=2;SwapEffectUpgradeEnable=0;' -Type String -ErrorAction SilentlyContinue
@@ -449,9 +469,12 @@ foreach ($exe in @('darner.exe', 'victory.exe', 'game_scarlett_master.exe')) {
 }
 Write-Output "  OK: DirectX High Performance привязан к исполняемым файлам."
 
-$darnerExe = Join-Path $GameDir 'darner.exe'
+$darnerExe = @('Extreme.exe', 'ExtremeUtility.exe', 'darner.exe') |
+    ForEach-Object { Join-Path $GameDir $_ } |
+    Where-Object { Test-Path $_ } |
+    Select-Object -First 1
 if ($Vendor -eq 'nvidia') {
-    if (Test-Path $darnerExe) {
+    if ($darnerExe -and (Test-Path $darnerExe)) {
         & $darnerExe nv-profile 2>&1 | ForEach-Object { Write-Output "  $_" }
     }
     $nvCode = @'
@@ -467,6 +490,7 @@ public class NvDrsUniversal {
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)] public delegate int NvAPI_DRS_SaveSettings_t(IntPtr hSession);
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)] public delegate int NvAPI_DRS_DestroySession_t(IntPtr hSession);
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)] public delegate int NvAPI_DRS_GetBaseProfile_t(IntPtr hSession, out IntPtr hProfile);
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)] public delegate int NvAPI_DRS_FindApplicationByName_t(IntPtr hSession, [MarshalAs(UnmanagedType.LPWStr)] string appName, out IntPtr hProfile, [In, Out] byte[] appBuf);
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)] public delegate int NvAPI_DRS_SetSetting_t(IntPtr hSession, IntPtr hProfile, [In] byte[] settingBuf);
     static void WriteDword(NvAPI_DRS_SetSetting_t setFn, IntPtr s, IntPtr p, uint id, uint val) {
         byte[] buf = new byte[12320];
@@ -485,14 +509,26 @@ public class NvDrsUniversal {
         var saveSett   = (NvAPI_DRS_SaveSettings_t)Marshal.GetDelegateForFunctionPointer(qi(0xFCBC7E14), typeof(NvAPI_DRS_SaveSettings_t));
         var destSess   = (NvAPI_DRS_DestroySession_t)Marshal.GetDelegateForFunctionPointer(qi(0xDAD9CFF8), typeof(NvAPI_DRS_DestroySession_t));
         var getBase    = (NvAPI_DRS_GetBaseProfile_t)Marshal.GetDelegateForFunctionPointer(qi(0xDA8466A0), typeof(NvAPI_DRS_GetBaseProfile_t));
+        var findApp    = (NvAPI_DRS_FindApplicationByName_t)Marshal.GetDelegateForFunctionPointer(qi(0xEEE566B2), typeof(NvAPI_DRS_FindApplicationByName_t));
         var setSet     = (NvAPI_DRS_SetSetting_t)Marshal.GetDelegateForFunctionPointer(qi(0x577DD202), typeof(NvAPI_DRS_SetSetting_t));
-        IntPtr hs, hb;
+        IntPtr hs, hb, ha;
         if (createSess(out hs) != 0) return "SESSION_ERR";
         try {
             loadSett(hs);
             getBase(hs, out hb);
             WriteDword(setSet, hs, hb, 0x00198FFF, 1);
             WriteDword(setSet, hs, hb, 0x00AC8497, 0xFFFFFFFF);
+            byte[] appBuf = new byte[16384];
+            foreach (string exeName in new[] { "Extreme.exe", "ExtremeUtility.exe", "darner.exe", "victory.exe" }) {
+                Array.Clear(appBuf, 0, appBuf.Length);
+                BitConverter.GetBytes((uint)((1 << 16) | 12296)).CopyTo(appBuf, 0);
+                if (findApp(hs, exeName, out ha, appBuf) == 0) {
+                    WriteDword(setSet, hs, ha, 0x00CE2691, 0); // Texture filtering - Quality = Quality
+                    WriteDword(setSet, hs, ha, 0x002ECAF2, 0); // Trilinear optimization = Off
+                    WriteDword(setSet, hs, ha, 0x00E73211, 0); // Anisotropic sample opt = Off
+                    WriteDword(setSet, hs, ha, 0x0084CD70, 0); // Anisotropic filter opt = Off
+                }
+            }
             return (saveSett(hs) == 0) ? "OK" : "SAVE_ERR";
         } finally { destSess(hs); }
     }
@@ -501,7 +537,7 @@ public class NvDrsUniversal {
     try {
         Add-Type -TypeDefinition $nvCode -ErrorAction SilentlyContinue
         $r = [NvDrsUniversal]::Apply()
-        Write-Output "  OK: NvAPI DRS Global Shader Cache = Unlimited ($r)"
+        Write-Output "  OK: NvAPI DRS Global Shader Cache = Unlimited, TexFilter = Quality ($r)"
     } catch {
         Write-Output "  ! NvAPI DRS: $($_.Exception.Message)"
     }

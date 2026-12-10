@@ -7,6 +7,7 @@ use std::os::windows::io::AsRawHandle;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 
@@ -198,26 +199,51 @@ pub fn spawn_logged_command(
 }
 
 /// Launches the game cleanly in the background with high-resolution timer & optional Deep Session Optimization.
+/// Returns a shared atomic game PID (`0` = preparing/not spawned yet, `u32::MAX` = failed/exited, `>0` = live child PID).
+#[allow(clippy::too_many_arguments)]
 pub fn spawn_game_session(
     console: SharedConsole,
     engine_exe: PathBuf,
     game_dir: PathBuf,
     play_args: Vec<String>,
+    envs: Vec<(String, String)>,
     optimize_dir: Option<PathBuf>,
     deep_optimize: bool,
-) {
-    let exe_name = engine_exe.file_name().and_then(|n| n.to_str()).unwrap_or("ExtremeUtility.exe");
-    let display_engine = if exe_name.eq_ignore_ascii_case("darner.exe") || exe_name.eq_ignore_ascii_case("extremeutility.exe") {
+    apply_nv_profile: bool,
+    hw: HardwareSnapshot,
+) -> Arc<AtomicU32> {
+    let exe_name = engine_exe.file_name().and_then(|n| n.to_str()).unwrap_or("Extreme.exe");
+    let is_extreme = exe_name.eq_ignore_ascii_case("extreme.exe") || exe_name.eq_ignore_ascii_case("larp.exe");
+    let display_engine = if is_extreme {
+        "Extreme (@lirika)"
+    } else if exe_name.eq_ignore_ascii_case("darner.exe") || exe_name.eq_ignore_ascii_case("extremeutility.exe") {
         "ExtremeUtility"
     } else {
         exe_name
     };
-    let title = format!("Запуск {} ({})", display_engine, play_args.get(1).map(String::as_str).unwrap_or("play"));
+    let sub = play_args.first().map(String::as_str).unwrap_or("play");
+    let title = format!("Запуск {} ({})", display_engine, sub);
     console.start_task(&title);
     if let Some(ref l) = console.logger {
-        l.info(&format!("Старт игровой сессии: {} (deep_optimize={deep_optimize})", engine_exe.display()));
+        l.info(&format!("Старт игровой сессии: {} (deep_optimize={deep_optimize}, nv_profile={apply_nv_profile})", engine_exe.display()));
     }
+    let game_pid = Arc::new(AtomicU32::new(0));
+    let pid_slot = Arc::clone(&game_pid);
     thread::spawn(move || {
+        if apply_nv_profile {
+            let mut nv_cmd = Command::new(&engine_exe);
+            nv_cmd.arg("nv-profile");
+            if is_extreme {
+                nv_cmd.args(["--mb", "2048"]);
+            }
+            let _ = nv_cmd
+                .current_dir(&game_dir)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .creation_flags(CREATE_NO_WINDOW)
+                .status();
+        }
         // Apply Session Boost: prefer local Optimize_System.ps1 if present, else use built-in universal optimizer.
         let mut used_disk_opt = false;
         let mut used_builtin_opt = false;
@@ -242,7 +268,7 @@ pub fn spawn_game_session(
             } else if let Ok((prog, args, cwd)) = optimizers::build_optimizer_command(
                 OptimizerAction::SessionOptimize,
                 Some(&game_dir),
-                &HardwareSnapshot::default(),
+                &hw,
             ) {
                 console.push_line("Применение встроенного ExtremeUtility Session Optimizer...".into());
                 if let Ok(out) = Command::new(prog)
@@ -268,26 +294,38 @@ pub fn spawn_game_session(
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .creation_flags(CREATE_NO_WINDOW);
+        // Strip legacy global VIctory env vars so stale system settings (e.g. VICTORY_OVERLAY=0)
+        // never suppress or desync CptnTrainer / Extreme.exe unless explicitly requested in `envs`.
+        for stale in ["VICTORY_OVERLAY", "VICTORY_BORDERLESS", "VICTORY_MENU_OPEN", "VICTORY_FPS_CAP"] {
+            cmd.env_remove(stale);
+        }
+        if !envs.is_empty() {
+            cmd.envs(envs);
+        }
 
         let result = match cmd.spawn() {
             Ok(mut child) => {
+                pid_slot.store(child.id(), Ordering::Release);
                 if deep_optimize {
+                    // Use ABOVE_NORMAL rather than HIGH so D3D shader compiler threads do not preempt OS/pagefile I/O.
                     // SAFETY: child.as_raw_handle() is a live Windows process handle until child.wait() consumes it.
                     unsafe {
                         windows_sys::Win32::System::Threading::SetPriorityClass(
                             child.as_raw_handle() as _,
-                            windows_sys::Win32::System::Threading::HIGH_PRIORITY_CLASS,
+                            windows_sys::Win32::System::Threading::ABOVE_NORMAL_PRIORITY_CLASS,
                         );
                     }
                 }
                 let t_out = spawn_pipe_reader(child.stdout.take(), console.clone());
                 let t_err = spawn_pipe_reader(child.stderr.take(), console.clone());
                 let status = child.wait();
+                pid_slot.store(u32::MAX, Ordering::Release);
                 if let Some(h) = t_out { let _ = h.join(); }
                 if let Some(h) = t_err { let _ = h.join(); }
                 status
             }
             Err(e) => {
+                pid_slot.store(u32::MAX, Ordering::Release);
                 // SAFETY: paired with timeBeginPeriod(1) above.
                 unsafe { windows_sys::Win32::Media::timeEndPeriod(1) };
                 console.finish_task(Some(-1), Some(format!("<<< Ошибка запуска: {e}")));
@@ -326,12 +364,25 @@ pub fn spawn_game_session(
         }
 
         let code = result.as_ref().ok().and_then(|s| s.code());
+        if code.is_some_and(|c| c != 0) {
+            let crash_log = crate::detect::darner_home().join(r"data\7952987A\crashes.log");
+            if let Ok(raw) = std::fs::read_to_string(&crash_log) {
+                let tail: Vec<&str> = raw.lines().rev().take(14).collect();
+                if !tail.is_empty() {
+                    console.push_line("=== Подробности из crashes.log (последний сбой) ===".into());
+                    for line in tail.into_iter().rev() {
+                        console.push_line(format!("  {line}"));
+                    }
+                }
+            }
+        }
         let summary = match result {
             Ok(s) => format!("<<< Сессия завершена (код {})", s.code().unwrap_or(0)),
             Err(e) => format!("<<< Ошибка: {e}"),
         };
         console.finish_task(code, Some(summary));
     });
+    game_pid
 }
 
 pub fn open_in_explorer(path: &Path) {

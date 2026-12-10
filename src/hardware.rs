@@ -1,5 +1,5 @@
 use std::path::Path;
-use sysinfo::{CpuRefreshKind, MemoryRefreshKind, ProcessesToUpdate, RefreshKind, System};
+use sysinfo::{CpuRefreshKind, MemoryRefreshKind, ProcessRefreshKind, ProcessesToUpdate, RefreshKind, System};
 use windows_sys::Win32::Foundation::{CloseHandle, ERROR_SUCCESS, FALSE, HANDLE};
 use windows_sys::Win32::Security::{GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation};
 use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
@@ -47,6 +47,8 @@ pub struct HardwareMonitor {
     gpu_name: String,
     gpu_vendor: GpuVendor,
     gpu_vram_gb: f64,
+    last_game_free_gb: Option<f64>,
+    last_c_free_gb: Option<f64>,
 }
 
 impl HardwareMonitor {
@@ -68,24 +70,40 @@ impl HardwareMonitor {
             gpu_name,
             gpu_vendor,
             gpu_vram_gb,
+            last_game_free_gb: None,
+            last_c_free_gb: None,
         }
     }
 
     pub fn sample(&mut self, game_dir: Option<&Path>) -> HardwareSnapshot {
+        self.sample_with_disks(game_dir, true)
+    }
+
+    pub fn sample_fast(&mut self) -> HardwareSnapshot {
+        self.sample_with_disks(None, false)
+    }
+
+    pub fn sample_with_disks(&mut self, game_dir: Option<&Path>, refresh_disks: bool) -> HardwareSnapshot {
+        if refresh_disks {
+            if let Some(gd) = game_dir {
+                self.last_game_free_gb = free_space_gb(gd);
+            }
+            self.last_c_free_gb = free_space_gb(Path::new(r"C:\"));
+        }
         let Some(ref mut sys) = self.sys else {
             return HardwareSnapshot {
                 gpu_name: self.gpu_name.clone(),
                 gpu_vendor: self.gpu_vendor,
                 gpu_vram_gb: self.gpu_vram_gb,
                 is_admin: self.is_admin,
-                game_drive_free_gb: game_dir.and_then(free_space_gb),
-                c_drive_free_gb: free_space_gb(Path::new(r"C:\")),
+                game_drive_free_gb: self.last_game_free_gb,
+                c_drive_free_gb: self.last_c_free_gb,
                 ..Default::default()
             };
         };
         sys.refresh_cpu_usage();
         sys.refresh_memory();
-        sys.refresh_processes(ProcessesToUpdate::All, true);
+        sys.refresh_processes_specifics(ProcessesToUpdate::All, true, ProcessRefreshKind::nothing());
 
         let cpu_brand = sys
             .cpus()
@@ -108,7 +126,7 @@ impl HardwareMonitor {
             let name = proc_.name().to_string_lossy().to_ascii_lowercase();
             if matches!(
                 name.as_str(),
-                "extremeutility.exe" | "darner.exe" | "victory.exe" | "game_scarlett_master.exe"
+                "extreme.exe" | "larp.exe" | "extremeutility.exe" | "darner.exe" | "victory.exe" | "game_scarlett_master.exe"
             ) {
                 running_game = Some((pid.as_u32(), proc_.name().to_string_lossy().into_owned()));
                 break;
@@ -130,8 +148,8 @@ impl HardwareMonitor {
             swap_used_gb,
             is_admin: self.is_admin,
             running_game,
-            game_drive_free_gb: game_dir.and_then(free_space_gb),
-            c_drive_free_gb: free_space_gb(Path::new(r"C:\")),
+            game_drive_free_gb: self.last_game_free_gb,
+            c_drive_free_gb: self.last_c_free_gb,
         }
     }
 }
@@ -149,13 +167,25 @@ pub fn parse_gpu_vendor(name: &str) -> GpuVendor {
     }
 }
 
-/// Reads all Windows Display class adapters from HKLM and picks the gaming GPU with highest VRAM.
+fn is_virtual_display_adapter(low: &str) -> bool {
+    low.contains("microsoft basic")
+        || low.contains("parsec")
+        || low.contains("spacedesk")
+        || low.contains("virtual")
+        || low.contains("indirect")
+        || low.contains("idd")
+        || low.contains("citrix")
+        || low.contains("luminon")
+}
+
+/// Reads all Windows Display class adapters from HKLM and picks the physical gaming GPU with highest VRAM.
 pub fn detect_primary_gpu() -> (String, GpuVendor, f64) {
     let mut best_name = String::new();
     let mut best_vendor = GpuVendor::Other;
     let mut best_bytes = 0u64;
+    let mut best_virtual = true;
 
-    for idx in 0..=10 {
+    for idx in 0..=24 {
         let subkey = format!(
             "SYSTEM\\CurrentControlSet\\Control\\Class\\{{4d36e968-e325-11ce-bfc1-08002be10318}}\\{idx:04}\0"
         );
@@ -172,15 +202,26 @@ pub fn detect_primary_gpu() -> (String, GpuVendor, f64) {
         // SAFETY: valid open HKEY handle.
         unsafe { RegCloseKey(hkey) };
 
-        if desc.is_empty() || desc.to_ascii_lowercase().contains("microsoft basic") {
+        let desc_low = desc.to_ascii_lowercase();
+        if desc.is_empty() || desc_low.contains("microsoft basic") {
             continue;
         }
+        let is_virtual = is_virtual_display_adapter(&desc_low);
         let vendor = parse_gpu_vendor(&desc);
-        let prefer = bytes > best_bytes || (best_name.is_empty() && bytes == 0);
+        let prefer = if best_name.is_empty() {
+            true
+        } else if best_virtual && !is_virtual {
+            true
+        } else if !best_virtual && is_virtual {
+            false
+        } else {
+            bytes > best_bytes
+        };
         if prefer {
             best_name = desc;
             best_vendor = vendor;
             best_bytes = bytes;
+            best_virtual = is_virtual;
         }
     }
 
@@ -228,7 +269,8 @@ fn read_reg_vram_bytes(hkey: HKEY, name: &str) -> Option<u64> {
 
 fn free_space_gb(path: &Path) -> Option<f64> {
     use std::os::windows::ffi::OsStrExt;
-    let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+    let existing = path.ancestors().find(|p| p.exists())?;
+    let wide: Vec<u16> = existing.as_os_str().encode_wide().chain([0]).collect();
     let mut free = 0u64;
     // SAFETY: `wide` is NUL-terminated and `free` is an initialized stack variable.
     let ok = unsafe { GetDiskFreeSpaceExW(wide.as_ptr(), &mut free, std::ptr::null_mut(), std::ptr::null_mut()) };
@@ -258,29 +300,42 @@ pub fn check_is_admin() -> bool {
     ok != 0 && elevation.TokenIsElevated != 0
 }
 
-/// Relaunches the current launcher executable with Administrator (UAC) elevation.
-pub fn relaunch_as_admin() -> Result<(), String> {
+/// Launches an executable with Administrator (UAC) elevation and optional arguments.
+pub fn launch_exe_elevated(exe: &std::path::Path, args: &str, dir: Option<&std::path::Path>) -> Result<(), String> {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::UI::Shell::ShellExecuteW;
     use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 
-    let exe = std::env::current_exe().map_err(|e| format!("current_exe: {e}"))?;
     let verb: Vec<u16> = "runas\0".encode_utf16().collect();
     let file: Vec<u16> = exe.as_os_str().encode_wide().chain([0]).collect();
-    // SAFETY: both strings are NUL-terminated and live through the synchronous ShellExecuteW call.
-    let rc = unsafe { ShellExecuteW(std::ptr::null_mut(), verb.as_ptr(), file.as_ptr(), std::ptr::null(), std::ptr::null(), SW_SHOWNORMAL) };
+    let params_wide: Option<Vec<u16>> = if args.is_empty() {
+        None
+    } else {
+        Some(args.encode_utf16().chain([0]).collect())
+    };
+    let dir_wide: Option<Vec<u16>> = dir.map(|d| d.as_os_str().encode_wide().chain([0]).collect());
+    let params_ptr = params_wide.as_ref().map_or(std::ptr::null(), |v| v.as_ptr());
+    let dir_ptr = dir_wide.as_ref().map_or(std::ptr::null(), |v| v.as_ptr());
+    // SAFETY: all wide strings are NUL-terminated and live through the synchronous ShellExecuteW call.
+    let rc = unsafe { ShellExecuteW(std::ptr::null_mut(), verb.as_ptr(), file.as_ptr(), params_ptr, dir_ptr, SW_SHOWNORMAL) };
     if (rc as isize) <= 32 {
         return Err(format!("Отмена или ошибка UAC (код {})", rc as isize));
     }
     Ok(())
 }
 
+/// Relaunches the current launcher executable with Administrator (UAC) elevation.
+pub fn relaunch_as_admin() -> Result<(), String> {
+    let exe = std::env::current_exe().map_err(|e| format!("current_exe: {e}"))?;
+    launch_exe_elevated(&exe, "", None)
+}
+
 /// Trims working sets across idle background processes safely (non-critical processes).
 pub fn trim_background_memory() -> usize {
-    let Ok(mut sys) = System::new() else {
+    let Ok(mut sys) = System::new_with_specifics(RefreshKind::nothing()) else {
         return 0;
     };
-    sys.refresh_processes(ProcessesToUpdate::All, true);
+    sys.refresh_processes_specifics(ProcessesToUpdate::All, true, ProcessRefreshKind::nothing());
     let my_pid = std::process::id();
     let mut trimmed = 0usize;
     for (pid, proc_) in sys.processes() {
@@ -291,7 +346,7 @@ pub fn trim_background_memory() -> usize {
         let name = proc_.name().to_string_lossy().to_ascii_lowercase();
         if matches!(
             name.as_str(),
-            "extremeutility.exe" | "darner.exe" | "victory.exe" | "game_scarlett_master.exe" | "dwm.exe" | "csrss.exe"
+            "extreme.exe" | "larp.exe" | "extremeutility.exe" | "darner.exe" | "victory.exe" | "game_scarlett_master.exe" | "dwm.exe" | "csrss.exe"
         ) {
             continue;
         }
@@ -320,7 +375,13 @@ pub fn kill_running_game() -> usize {
         let name = proc_.name().to_string_lossy().to_ascii_lowercase();
         if matches!(
             name.as_str(),
-            "extremeutility.exe" | "darner.exe" | "victory.exe" | "game_scarlett_master.exe"
+            "extreme.exe"
+                | "larp.exe"
+                | "extremeutility.exe"
+                | "darner.exe"
+                | "victory.exe"
+                | "game_scarlett_master.exe"
+                | "cptntrainer-injector.exe"
         ) {
             // SAFETY: OpenProcess with TERMINATE right for the matching pid.
             let handle = unsafe { OpenProcess(0x0001, FALSE, pid.as_u32()) };
